@@ -36,6 +36,14 @@
 
 set -o pipefail
 
+# The platform stops a run after 20 seconds. The solution's compile and the tests get limits
+# of their own, so that a solution that never ends gets a message that says what happened.
+start_ms=$(date +%s%3N)
+# The compile limit is generous: on a slow machine a big solution can take 9 seconds to
+# compile (measured for practice exercises at a quarter of a CPU), and the limit must only
+# catch a compile that would never end.
+compile_limit=14
+
 build_dir="$1"
 output_dir="$2"
 runner_dir=/opt/test-runner
@@ -70,7 +78,41 @@ report_errors () {
         keep { print }
     ' | sed -E 's/^([^: ]+\.lean:[0-9]+:[0-9]+): error(\([^)]*\))?: /error: \1: /')
     [ -n "${errors}" ] || return 1
-    jq -n --arg msg "${errors}" '{version: 3, status: "error", message: $msg}' > "${output_dir}/results.json"
+    # The message goes through stdin, not an argument, which has a size limit. The interface
+    # limits it to 65535 characters.
+    printf '%s' "${errors}" | head -c 65535 | jq -Rs '{version: 3, status: "error", message: .}' \
+        > "${output_dir}/results.json"
+}
+
+# Run lean on a module, with lean's arguments after the module's name, and put what it printed
+# in lean_output. The solution is compiled with `--json`, which keeps what its commands print
+# (`#eval`, `#print`, `#check`) apart from warnings and errors: lean_output gets only the
+# warnings and errors, in lean's usual format, and the rest goes to the file that LeanTest
+# reads to show it with the tests (see "Output" in vendor/LeanTest/Test.lean).
+eval_output="${out}/eval-output.tsv"
+run_lean () {
+    module="$1"
+    shift
+    if [ "${module}" != Solution ]; then
+        lean_output=$("${toolchain}/bin/lean" "$@" 2>&1)
+        return
+    fi
+    local status=0
+    lean_output=$(timeout "${compile_limit}" "${toolchain}/bin/lean" --json "$@" 2>&1) || status=$?
+    if [ "${status}" = 124 ]; then
+        # The solution was still compiling: an #eval that never ends, or a very slow proof.
+        printf 'Lean was stopped because it took too long to check your solution.\nIs there an #eval that never ends, or a proof that takes too long to check?' \
+            | jq -Rs '{version: 3, status: "error", message: .}' > "${output_dir}/results.json"
+        exit 0
+    fi
+    # Only the start of a long message is kept: a test shows at most 500 characters of output.
+    printf '%s\n' "${lean_output}" | jq -rR 'fromjson? | objects
+        | select(.severity == "information") | [.fileName, .pos.line, .data[0:2000]] | @tsv' > "${eval_output}"
+    lean_output=$(printf '%s\n' "${lean_output}" | jq -rR '(try fromjson catch null) as $m
+        | if ($m | type) != "object" then .
+          elif $m.severity == "information" then empty
+          else "\($m.fileName):\($m.pos.line):\($m.pos.column): \($m.severity): \($m.data)" end')
+    return ${status}
 }
 
 # Lake only builds Extra when the solution or the tests import it.
@@ -86,12 +128,12 @@ pids=()
 unfinished=false
 for module in ${modules}; do
     lean_args=("${module}.lean" -o "${out}/${module}.olean" -i "${out}/${module}.ilean" -c "${out}/${module}.c")
-    if ! lean_output=$("${toolchain}/bin/lean" -DwarningAsError=true "${lean_args[@]}" 2>&1); then
+    if ! run_lean "${module}" -DwarningAsError=true "${lean_args[@]}"; then
         if [ "${module}" = Solution ] && printf '%s' "${lean_output}" | grep -q 'declaration uses .sorry.'; then
             # The compiler says that a declaration uses `sorry`, which `admit` and `stop` also do.
             # Try the solution once more with that warning switched off. Every other
             # warning is still an error, so this only succeeds for an unfinished solution.
-            if lean_output=$("${toolchain}/bin/lean" -DwarningAsError=true -Dwarn.sorry=false "${lean_args[@]}" 2>&1); then
+            if run_lean "${module}" -DwarningAsError=true -Dwarn.sorry=false "${lean_args[@]}"; then
                 unfinished=true
             else
                 report_errors "${lean_output}" && exit 0
@@ -133,6 +175,18 @@ if ${unfinished}; then
     export LEAN="${toolchain}/bin/lean"
 else
     unset LEAN
+fi
+# The tests get the time that is left until 18 seconds into the run, and at least 3 seconds.
+# A single test may take 3 seconds (see "Time limits" in vendor/LeanTest/Test.lean).
+tests_limit=$(( 18000 - ($(date +%s%3N) - start_ms) ))
+[ "${tests_limit}" -lt 3000 ] && tests_limit=3000
+export LEANTEST_TOTAL_TIME_LIMIT="${tests_limit}"
+
+# LEANTEST_EVAL_OUTPUT names the file with what the solution's commands printed while it compiled.
+if [ -s "${eval_output}" ]; then
+    export LEANTEST_EVAL_OUTPUT="${eval_output}"
+else
+    unset LEANTEST_EVAL_OUTPUT
 fi
 EXERCISM_OUTPUT_DIR="${output_dir}" EXERCISM_TEST_FILE="${build_dir}/ExerciseTest.lean" \
     "${out}/ExerciseTest" > /dev/null 2>&1
