@@ -74,17 +74,10 @@ cflags=(
 
 # Print the errors in lean's output ($1), in the format bin/run.sh gives the errors of
 # `lake test`: "error: Solution.lean:4:2: <message>".
-# The image's awk is mawk, which has no gensub(), so the position is cut out with match().
 format_errors () {
-    awk '
+    gawk '
         /^[^: ]+\.lean:[0-9]+:[0-9]+: (error|warning|info)/ { keep = ($0 ~ /^[^: ]+\.lean:[0-9]+:[0-9]+: error/) }
-        !keep { next }
-        match($0, /^[^: ]+\.lean:[0-9]+:[0-9]+: error(\([^)]*\))?: /) {
-            position = substr($0, 1, RLENGTH)
-            sub(/: error(\([^)]*\))?: $/, "", position)
-            $0 = "error: " position ": " substr($0, RLENGTH + 1)
-        }
-        { print }
+        keep { print gensub(/^([^: ]+\.lean:[0-9]+:[0-9]+): error(\([^)]*\))?: /, "error: \\1: ", 1) }
     ' <<< "$1"
 }
 # Write a results.json that reports the errors in lean's output ($1). Fails if it has no error.
